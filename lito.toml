@@ -1,0 +1,28 @@
+[package]
+name = "ligif"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+authors = ["hypengw <hypengwip@gmail.com>"]
+
+[lib]
+name = "ligif"
+module = "ligif"
+archive = "ligif"
+sources = ["src/lib.cppm", "src/decoder.cpp"]
+
+[[test]]
+name = "ligif-tests"
+sources = ["tests/main.cpp", "tests/gif.cpp"]
+
+[profile.base]
+safety = true
+exceptions = false
+rtti = false
+
+[dependencies]
+rstd-std = { version = "0.1.17", pub = true }
+licolor = { version = "0.1.0", pub = true }
+licompto = { version = "0.1.0" }
+
+[dev-dependencies]
+rstd-test = { version = "0.1.17" }
