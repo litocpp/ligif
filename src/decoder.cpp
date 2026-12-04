@@ -105,6 +105,26 @@ struct Frame {
     bool  interlaced;
 };
 
+struct GraphicControl {
+    Option<u8> transparency;
+    u32        delay_ms {};
+    Disposal   disposal = Disposal::Unspecified;
+};
+
+struct SourceFrame {
+    Frame          rect;
+    GraphicControl control;
+
+    auto info() const noexcept -> FrameInfo {
+        return { u32(rect.left.to_primitive()),
+                 u32(rect.top.to_primitive()),
+                 u32(rect.width.to_primitive()),
+                 u32(rect.height.to_primitive()),
+                 control.delay_ms,
+                 control.disposal };
+    }
+};
+
 auto read_frame(GifInput& input, Header header) -> GifResult<Frame> {
     array<u8, 9> descriptor {};
     auto         read = input.read(descriptor.as_mut_slice());
@@ -123,7 +143,44 @@ auto read_frame(GifInput& input, Header header) -> GifResult<Frame> {
     return Ok(frame);
 }
 
-auto read_extension(GifInput& input, Option<u8>& transparency) -> GifResult<empty> {
+auto disposal_method(unsigned packed) noexcept -> Disposal {
+    switch ((packed >> 2u) & 7u) {
+    case 1: return Disposal::Keep;
+    case 2: return Disposal::Background;
+    case 3:
+    case 4: return Disposal::Previous;
+    default: return Disposal::Unspecified;
+    }
+}
+
+auto read_application(GifInput& input, u32& loop_count) -> GifResult<empty> {
+    array<u8, 11> identifier {};
+    auto          read = input.read(identifier.as_mut_slice());
+    if (read.is_err()) return read;
+    const auto name = identifier.as_slice();
+    if (name != "NETSCAPE2.0"_bytes && name != "ANIMEXTS1.0"_bytes) return input.skip_subblocks();
+
+    auto length = input.octet();
+    if (length.is_err()) return Err(length.unwrap_err());
+    const auto count = length.unwrap();
+    if (count == u8()) return Ok(empty {});
+    if (count == u8(3)) {
+        array<u8, 3> payload {};
+        auto         decoded = input.read(payload.as_mut_slice());
+        if (decoded.is_err()) return decoded;
+        const auto bytes = payload.as_slice();
+        if (bytes[usize()] == u8(1)) {
+            const auto repeats = le16(bytes, usize(1)).to_primitive();
+            loop_count         = u32(repeats == 0 ? 0 : repeats + 1);
+        }
+    } else {
+        auto skipped = input.skip(usize(count.to_primitive()));
+        if (skipped.is_err()) return skipped;
+    }
+    return input.skip_subblocks();
+}
+
+auto read_extension(GifInput& input, GraphicControl& graphic, u32& loop_count) -> GifResult<empty> {
     auto read_label = input.octet();
     if (read_label.is_err()) return Err(read_label.unwrap_err());
     const auto label = read_label.unwrap().to_primitive();
@@ -138,12 +195,16 @@ auto read_extension(GifInput& input, Option<u8>& transparency) -> GifResult<empt
             if (read.is_err()) return read;
             const auto bytes = control.as_slice();
             if (bytes[usize(4)] != u8()) return Err(Error::InvalidData());
-            transparency = (bytes[usize()].to_primitive() & 1u) ? Some(bytes[usize(3)]) : None();
+            const auto packed    = bytes[usize()].to_primitive();
+            graphic.transparency = (packed & 1u) ? Some(bytes[usize(3)]) : None();
+            graphic.delay_ms     = u32(le16(bytes, usize(1)).to_primitive() * 10u);
+            graphic.disposal     = disposal_method(packed);
             return Ok(empty {});
         }
+        if (label == 0xff) return read_application(input, loop_count);
         auto skipped = input.skip(usize(expected_size.to_primitive()));
         if (skipped.is_err()) return skipped;
-        if (label == 0x01) transparency = None();
+        graphic = {};
     }
     return input.skip_subblocks();
 }
@@ -157,11 +218,13 @@ struct FrameOutput {
 
     auto append(slice<u8> indices, const Palette& palette) -> GifResult<empty> {
         if (indices.len() > frame.width * frame.height - written) return Err(Error::InvalidData());
+        const auto grayscale = palette.count == usize();
         for (auto index : indices) {
             const auto i = usize(index.to_primitive());
-            if (i >= palette.count) return Err(Error::InvalidData());
+            if (! grayscale && i >= palette.count) return Err(Error::InvalidData());
             if (transparency.is_none() || *transparency != index) {
-                const auto color = palette.colors[i];
+                const auto color =
+                    grayscale ? licolor::Rgb8 { index, index, index } : palette.colors[i];
                 const auto pixel = (frame.top + y) * canvas.stride + (frame.left + x) * usize(4);
                 canvas.bytes[pixel + usize(0)] = color.red;
                 canvas.bytes[pixel + usize(1)] = color.green;
@@ -190,7 +253,6 @@ auto decode_frame(GifInput&      input,
                   FrameOutput&   output,
                   const Palette& palette,
                   usize          max_working_bytes) -> GifResult<empty> {
-    if (palette.count == usize()) return Err(Error::InvalidData());
     auto code_size = input.lzw_code_size();
     if (code_size.is_err()) return Err(code_size.unwrap_err());
     const auto pixels = output.frame.width * output.frame.height;
@@ -247,20 +309,25 @@ auto skip_frame(GifInput& input, Frame frame) -> GifResult<empty> {
     return input.skip_subblocks();
 }
 
-auto read_first_image(GifInput&      input,
-                      Header         header,
-                      Frame          frame,
-                      const Palette& global,
-                      Option<u8>     transparency,
-                      usize          max_output_bytes,
-                      usize          max_working_bytes) -> GifResult<licolor::PixelBuffer> {
+auto draw_frame(GifInput&             input,
+                SourceFrame           frame,
+                const Palette&        global,
+                licolor::PixelViewMut canvas,
+                usize                 max_working_bytes,
+                bool                  allow_grayscale) -> GifResult<empty> {
     Palette local {};
-    if (frame.local_colors != usize()) {
-        auto read = read_palette(input, frame.local_colors, local);
-        if (read.is_err()) return Err(read.unwrap_err());
+    if (frame.rect.local_colors != usize()) {
+        auto read = read_palette(input, frame.rect.local_colors, local);
+        if (read.is_err()) return read;
     }
-    auto allocated = licolor::PixelBuffer::make(
-        header.width, header.height, header.pixel_format(), max_output_bytes);
+    const auto& palette = frame.rect.local_colors == usize() ? global : local;
+    if (palette.count == usize() && ! allow_grayscale) return Err(Error::InvalidData());
+    FrameOutput output { frame.rect, canvas, frame.control.transparency };
+    return decode_frame(input, output, palette, max_working_bytes);
+}
+
+auto raster(u32 width, u32 height, usize limit) -> GifResult<licolor::PixelBuffer> {
+    auto allocated = licolor::PixelBuffer::make(width, height, licolor::PixelFormat::Rgba8, limit);
     if (allocated.is_err()) {
         switch (allocated.unwrap_err()) {
         case licolor::PixelError::LimitExceeded: return Err(Error::LimitExceeded());
@@ -268,12 +335,24 @@ auto read_first_image(GifInput&      input,
         default: return Err(Error::InvalidData());
         }
     }
-    auto        pixels = allocated.unwrap();
-    FrameOutput output { frame, pixels.view_mut(), transparency };
-    const auto& palette = frame.local_colors == usize() ? global : local;
-    auto        decoded = decode_frame(input, output, palette, max_working_bytes);
-    if (decoded.is_err()) return Err(decoded.unwrap_err());
-    return Ok(rstd::move(pixels));
+    return Ok(allocated.unwrap());
+}
+
+void copy_rect(licolor::PixelView source, licolor::PixelViewMut destination) {
+    for (u32 y {}; y < source.height; ++y)
+        rstd::slice_::copy_from_slice(destination.row(y).unwrap(), source.row(y).unwrap());
+}
+
+void fill_rect(licolor::PixelViewMut destination, licolor::Srgba8 color) {
+    for (u32 y {}; y < destination.height; ++y) {
+        auto row = destination.row(y).unwrap();
+        for (usize i {}; i < row.len(); i += usize(4)) {
+            row[i]            = color.r;
+            row[i + usize(1)] = color.g;
+            row[i + usize(2)] = color.b;
+            row[i + usize(3)] = color.a;
+        }
+    }
 }
 } // namespace
 
@@ -281,12 +360,142 @@ struct StreamDecoderState {
     GifInput input;
     Header   header;
     usize    global_colors, max_output_bytes, max_working_bytes;
+    usize    background_index;
+    Palette  global {};
+    u32      loop_count { 1 };
+
+    auto read_global_palette() -> GifResult<empty> {
+        return read_palette(input, global_colors, global);
+    }
+
+    auto next_source_frame() -> GifResult<Option<SourceFrame>> {
+        GraphicControl control {};
+        for (;;) {
+            auto next = input.octet();
+            if (next.is_err()) return Err(next.unwrap_err());
+            const auto tag = next.unwrap();
+            if (tag == trailer) return Ok(Option<SourceFrame> {});
+            if (tag == extension) {
+                auto read = read_extension(input, control, loop_count);
+                if (read.is_err()) return Err(read.unwrap_err());
+                continue;
+            }
+            if (tag != image_separator) return Err(Error::InvalidData());
+            auto descriptor = read_frame(input, header);
+            if (descriptor.is_err()) return Err(descriptor.unwrap_err());
+            return Ok(Option<SourceFrame>(Some(SourceFrame { descriptor.unwrap(), control })));
+        }
+    }
+
+    auto background(GraphicControl control) const noexcept -> licolor::Srgba8 {
+        if (control.transparency.is_some() || background_index >= global.count)
+            return { u8(), u8(), u8(), u8() };
+        const auto color = global.colors[background_index];
+        return { color.red, color.green, color.blue, u8(255) };
+    }
+};
+
+struct AnimationDecoderState {
+    Box<StreamDecoderState> stream;
+    licolor::PixelBuffer    canvas;
+    Option<SourceFrame>     pending;
+    bool                    at_first_frame = true;
+    bool                    ended          = false;
+    bool                    failed         = false;
+
+    auto render(SourceFrame frame) -> GifResult<AnimationFrame> {
+        const auto                   metadata  = frame.info();
+        auto                         work_left = stream->max_working_bytes - canvas.bytes().len();
+        Option<licolor::PixelBuffer> saved;
+        if (metadata.disposal == Disposal::Previous) {
+            auto storage = raster(metadata.width, metadata.height, work_left);
+            if (storage.is_err()) return Err(storage.unwrap_err());
+            auto snapshot = storage.unwrap();
+            auto part = canvas.view()
+                            .subview(metadata.left, metadata.top, metadata.width, metadata.height)
+                            .unwrap();
+            copy_rect(part, snapshot.view_mut());
+            work_left -= snapshot.bytes().len();
+            saved = Some(rstd::move(snapshot));
+        }
+
+        auto drawn = draw_frame(
+            stream->input, frame, stream->global, canvas.view_mut(), work_left, ! at_first_frame);
+        if (drawn.is_err()) return Err(drawn.unwrap_err());
+        auto output = raster(canvas.width(), canvas.height(), stream->max_output_bytes);
+        if (output.is_err()) return Err(output.unwrap_err());
+        auto pixels = output.unwrap();
+        rstd::slice_::copy_from_slice(pixels.view_mut().bytes, canvas.bytes());
+
+        if (metadata.disposal == Disposal::Background || saved.is_some()) {
+            auto part = canvas.view_mut()
+                            .subview(metadata.left, metadata.top, metadata.width, metadata.height)
+                            .unwrap();
+            if (saved.is_some())
+                copy_rect(saved->view(), part);
+            else
+                fill_rect(part, stream->background(frame.control));
+        }
+        at_first_frame = false;
+        return Ok(AnimationFrame { metadata, rstd::move(pixels) });
+    }
+
+    auto next_frame() -> GifResult<Option<AnimationFrame>> {
+        if (failed) return Err(Error::InvalidState());
+        if (ended) return Ok(Option<AnimationFrame> {});
+        auto frame = pending.take();
+        if (frame.is_none()) {
+            auto read = stream->next_source_frame();
+            if (read.is_err()) {
+                failed = true;
+                return Err(read.unwrap_err());
+            }
+            frame = read.unwrap();
+            if (frame.is_none()) {
+                ended = true;
+                return Ok(Option<AnimationFrame> {});
+            }
+        }
+        auto image = render(frame.unwrap());
+        if (image.is_err()) {
+            failed = true;
+            return Err(image.unwrap_err());
+        }
+        return Ok(Option<AnimationFrame>(Some(image.unwrap())));
+    }
 };
 
 auto matches_signature(slice<u8> bytes) noexcept -> bool {
     if (bytes.len() < usize(6)) return false;
     const auto signature = bytes.subslice(usize(), usize(6));
     return signature == "GIF87a"_bytes || signature == "GIF89a"_bytes;
+}
+
+AnimationDecoder::AnimationDecoder(Box<AnimationDecoderState> state) noexcept
+    : state_(Some(rstd::move(state))) {
+}
+
+AnimationDecoder::AnimationDecoder(AnimationDecoder&& other) noexcept: state_(other.state_.take()) {
+}
+
+auto AnimationDecoder::operator=(AnimationDecoder&& other) noexcept -> AnimationDecoder& {
+    if (this != &other) state_ = other.state_.take();
+    return *this;
+}
+
+AnimationDecoder::~AnimationDecoder() = default;
+
+auto AnimationDecoder::info() const noexcept -> Header {
+    return state_.is_some() ? (*state_)->stream->header : Header {};
+}
+
+auto AnimationDecoder::loop_count() const noexcept -> u32 {
+    return state_.is_some() ? (*state_)->stream->loop_count : u32(1);
+}
+
+auto AnimationDecoder::next_frame() -> GifResult<Option<AnimationFrame>> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    return (*state_)->next_frame();
 }
 
 StreamDecoder::StreamDecoder(Box<StreamDecoderState> state) noexcept
@@ -334,7 +543,8 @@ auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>> input,
                              header,
                              palette_size(bytes[usize(10)]),
                              limits.max_output_bytes,
-                             max_working_bytes });
+                             max_working_bytes,
+                             usize(bytes[usize(11)].to_primitive()) });
     if (state.is_err()) return Err(Error::Allocation());
     return Ok(StreamDecoder(state.unwrap()));
 }
@@ -348,45 +558,49 @@ auto StreamDecoder::decode() && -> GifResult<Image> {
     if (state_.is_none()) return Err(Error::InvalidState());
     auto       state  = state_.take().unwrap();
     const auto header = state->header;
-    Palette    global {};
-    auto       read = read_palette(state->input, state->global_colors, global);
+    auto       read   = state->read_global_palette();
     if (read.is_err()) return Err(read.unwrap_err());
-    Option<u8>                   transparency {};
-    Option<licolor::PixelBuffer> pixels {};
-    for (;;) {
-        auto next = state->input.octet();
-        if (next.is_err()) return Err(next.unwrap_err());
-        const auto tag = next.unwrap();
-        if (tag == trailer) {
-            if (pixels.is_none()) return Err(Error::InvalidData());
-            return Ok(Image { header, pixels.take().unwrap() });
-        }
-        if (tag == extension) {
-            auto skipped = read_extension(state->input, transparency);
-            if (skipped.is_err()) return Err(skipped.unwrap_err());
-            continue;
-        }
-        if (tag != image_separator) return Err(Error::InvalidData());
+    auto first = state->next_source_frame();
+    if (first.is_err()) return Err(first.unwrap_err());
+    auto frame = first.unwrap();
+    if (frame.is_none()) return Err(Error::InvalidData());
 
-        auto descriptor = read_frame(state->input, header);
-        if (descriptor.is_err()) return Err(descriptor.unwrap_err());
-        const auto frame = descriptor.unwrap();
-        if (pixels.is_none()) {
-            auto decoded = read_first_image(state->input,
-                                            header,
-                                            frame,
-                                            global,
-                                            transparency,
-                                            state->max_output_bytes,
-                                            state->max_working_bytes);
-            if (decoded.is_err()) return Err(decoded.unwrap_err());
-            pixels = Some(decoded.unwrap());
-        } else {
-            auto skipped = skip_frame(state->input, frame);
-            if (skipped.is_err()) return Err(skipped.unwrap_err());
-        }
-        transparency = None();
+    auto output = raster(header.width, header.height, state->max_output_bytes);
+    if (output.is_err()) return Err(output.unwrap_err());
+    auto pixels = output.unwrap();
+    auto drawn  = draw_frame(state->input,
+                             frame.unwrap(),
+                             state->global,
+                             pixels.view_mut(),
+                             state->max_working_bytes,
+                             false);
+    if (drawn.is_err()) return Err(drawn.unwrap_err());
+
+    for (;;) {
+        auto next = state->next_source_frame();
+        if (next.is_err()) return Err(next.unwrap_err());
+        auto later = next.unwrap();
+        if (later.is_none()) return Ok(Image { header, rstd::move(pixels) });
+        auto skipped = skip_frame(state->input, later.unwrap().rect);
+        if (skipped.is_err()) return Err(skipped.unwrap_err());
     }
+}
+
+auto StreamDecoder::into_animation() && -> GifResult<AnimationDecoder> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    auto state = state_.take().unwrap();
+    auto read  = state->read_global_palette();
+    if (read.is_err()) return Err(read.unwrap_err());
+    auto first = state->next_source_frame();
+    if (first.is_err()) return Err(first.unwrap_err());
+    auto frame = first.unwrap();
+    if (frame.is_none()) return Err(Error::InvalidData());
+    auto canvas = raster(state->header.width, state->header.height, state->max_working_bytes);
+    if (canvas.is_err()) return Err(canvas.unwrap_err());
+    auto made = Box<AnimationDecoderState>::try_make(
+        AnimationDecoderState { rstd::move(state), canvas.unwrap(), frame });
+    if (made.is_err()) return Err(Error::Allocation());
+    return Ok(AnimationDecoder(made.unwrap()));
 }
 
 auto decode(slice<u8> bytes, DecodeLimits limits, usize max_working_bytes) -> GifResult<Image> {

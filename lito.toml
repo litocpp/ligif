@@ -12,7 +12,7 @@ sources = ["src/lib.cppm", "src/decoder.cpp"]
 
 [[test]]
 name = "ligif-tests"
-sources = ["tests/main.cpp", "tests/gif.cpp"]
+sources = ["tests/main.cpp", "tests/gif.cpp", "tests/animation.cpp"]
 
 [profile.base]
 safety = true

@@ -9,7 +9,8 @@ using namespace rstd::prelude;
 namespace ligif
 {
 struct StreamDecoderState;
-}
+struct AnimationDecoderState;
+} // namespace ligif
 
 export namespace ligif
 {
@@ -39,12 +40,47 @@ struct Image {
     licolor::PixelBuffer pixels;
 };
 
+enum class Disposal
+{
+    Unspecified,
+    Keep,
+    Background,
+    Previous
+};
+
+struct FrameInfo {
+    u32      left {}, top {}, width {}, height {}, delay_ms {};
+    Disposal disposal = Disposal::Unspecified;
+};
+
+struct AnimationFrame {
+    FrameInfo            info;
+    licolor::PixelBuffer pixels;
+};
+
 struct DecodeLimits {
     usize max_input_bytes { 256 * 1024 * 1024 };
     usize max_output_bytes { 256 * 1024 * 1024 };
 };
 
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
+
+class AnimationDecoder {
+    Option<Box<AnimationDecoderState>> state_;
+    explicit AnimationDecoder(Box<AnimationDecoderState> state) noexcept;
+    friend class StreamDecoder;
+
+public:
+    AnimationDecoder(AnimationDecoder&& other) noexcept;
+    auto operator=(AnimationDecoder&& other) noexcept -> AnimationDecoder&;
+    ~AnimationDecoder();
+
+    auto info() const noexcept -> Header;
+    // Total plays, including the first play. Zero means infinite. Extensions can update this.
+    auto loop_count() const noexcept -> u32;
+    // Returns an owned logical-screen image, or None after the trailer. An error ends decoding.
+    auto next_frame() -> GifResult<Option<AnimationFrame>>;
+};
 
 class StreamDecoder {
     Option<Box<StreamDecoderState>> state_;
@@ -57,7 +93,7 @@ public:
     auto operator=(StreamDecoder&& other) noexcept -> StreamDecoder&;
     ~StreamDecoder();
 
-    // Reads the logical screen header. The working limit applies to the LZW decoder state.
+    // Reads the logical screen header. The working limit covers LZW and any compositing buffers.
     static auto open(Box<dyn<rstd::io::Read>> input,
                      DecodeLimits             limits            = {},
                      usize                    max_working_bytes = usize(256 * 1024 * 1024))
@@ -73,6 +109,8 @@ public:
 
     // Draws the first image on a transparent canvas and consumes through the GIF trailer.
     auto decode() && -> GifResult<Image>;
+    // Reads through the first image descriptor so leading animation extensions are available.
+    auto into_animation() && -> GifResult<AnimationDecoder>;
 };
 
 auto decode(slice<u8>    bytes,
