@@ -249,15 +249,16 @@ struct FrameOutput {
     }
 };
 
-auto decode_frame(GifInput&      input,
-                  FrameOutput&   output,
-                  const Palette& palette,
-                  usize          max_working_bytes) -> GifResult<empty> {
+auto decode_frame(GifInput&              input,
+                  FrameOutput&           output,
+                  const Palette&         palette,
+                  usize                  max_working_bytes,
+                  const SharedAllocator& allocator) -> GifResult<empty> {
     auto code_size = input.lzw_code_size();
     if (code_size.is_err()) return Err(code_size.unwrap_err());
     const auto pixels = output.frame.width * output.frame.height;
     auto       made   = licompto::LzwDecoder::make(
-        code_size.unwrap(), u64(pixels.to_primitive()), max_working_bytes);
+        code_size.unwrap(), u64(pixels.to_primitive()), max_working_bytes, allocator.clone());
     if (made.is_err()) {
         auto error = made.unwrap_err();
         if (error.is_Allocation()) return Err(Error::Allocation());
@@ -309,12 +310,13 @@ auto skip_frame(GifInput& input, Frame frame) -> GifResult<empty> {
     return input.skip_subblocks();
 }
 
-auto draw_frame(GifInput&             input,
-                SourceFrame           frame,
-                const Palette&        global,
-                licolor::PixelViewMut canvas,
-                usize                 max_working_bytes,
-                bool                  allow_grayscale) -> GifResult<empty> {
+auto draw_frame(GifInput&              input,
+                SourceFrame            frame,
+                const Palette&         global,
+                licolor::PixelViewMut  canvas,
+                usize                  max_working_bytes,
+                bool                   allow_grayscale,
+                const SharedAllocator& allocator) -> GifResult<empty> {
     Palette local {};
     if (frame.rect.local_colors != usize()) {
         auto read = read_palette(input, frame.rect.local_colors, local);
@@ -323,11 +325,13 @@ auto draw_frame(GifInput&             input,
     const auto& palette = frame.rect.local_colors == usize() ? global : local;
     if (palette.count == usize() && ! allow_grayscale) return Err(Error::InvalidData());
     FrameOutput output { frame.rect, canvas, frame.control.transparency };
-    return decode_frame(input, output, palette, max_working_bytes);
+    return decode_frame(input, output, palette, max_working_bytes, allocator);
 }
 
-auto raster(u32 width, u32 height, usize limit) -> GifResult<licolor::PixelBuffer> {
-    auto allocated = licolor::PixelBuffer::make(width, height, licolor::PixelFormat::Rgba8, limit);
+auto raster(u32 width, u32 height, usize limit, const SharedAllocator& allocator)
+    -> GifResult<licolor::PixelBuffer> {
+    auto allocated = licolor::PixelBuffer::make(
+        width, height, licolor::PixelFormat::Rgba8, limit, allocator.clone());
     if (allocated.is_err()) {
         switch (allocated.unwrap_err()) {
         case licolor::PixelError::LimitExceeded: return Err(Error::LimitExceeded());
@@ -357,12 +361,13 @@ void fill_rect(licolor::PixelViewMut destination, licolor::Srgba8 color) {
 } // namespace
 
 struct StreamDecoderState {
-    GifInput input;
-    Header   header;
-    usize    global_colors, max_output_bytes, max_working_bytes;
-    usize    background_index;
-    Palette  global {};
-    u32      loop_count { 1 };
+    GifInput        input;
+    Header          header;
+    usize           global_colors, max_output_bytes, max_working_bytes;
+    usize           background_index;
+    SharedAllocator allocator;
+    Palette         global {};
+    u32             loop_count { 1 };
 
     auto read_global_palette() -> GifResult<empty> {
         return read_palette(input, global_colors, global);
@@ -396,19 +401,17 @@ struct StreamDecoderState {
 };
 
 struct AnimationDecoderState {
-    Box<StreamDecoderState> stream;
-    licolor::PixelBuffer    canvas;
-    Option<SourceFrame>     pending;
-    bool                    at_first_frame = true;
-    bool                    ended          = false;
-    bool                    failed         = false;
+    Box<StreamDecoderState, SharedAllocator> stream;
+    licolor::PixelBuffer                     canvas;
+    Option<SourceFrame>                      pending;
+    bool                                     at_first_frame = true;
 
     auto render(SourceFrame frame) -> GifResult<AnimationFrame> {
         const auto                   metadata  = frame.info();
         auto                         work_left = stream->max_working_bytes - canvas.bytes().len();
         Option<licolor::PixelBuffer> saved;
         if (metadata.disposal == Disposal::Previous) {
-            auto storage = raster(metadata.width, metadata.height, work_left);
+            auto storage = raster(metadata.width, metadata.height, work_left, stream->allocator);
             if (storage.is_err()) return Err(storage.unwrap_err());
             auto snapshot = storage.unwrap();
             auto part = canvas.view()
@@ -419,10 +422,16 @@ struct AnimationDecoderState {
             saved = Some(rstd::move(snapshot));
         }
 
-        auto drawn = draw_frame(
-            stream->input, frame, stream->global, canvas.view_mut(), work_left, ! at_first_frame);
+        auto drawn = draw_frame(stream->input,
+                                frame,
+                                stream->global,
+                                canvas.view_mut(),
+                                work_left,
+                                ! at_first_frame,
+                                stream->allocator);
         if (drawn.is_err()) return Err(drawn.unwrap_err());
-        auto output = raster(canvas.width(), canvas.height(), stream->max_output_bytes);
+        auto output =
+            raster(canvas.width(), canvas.height(), stream->max_output_bytes, stream->allocator);
         if (output.is_err()) return Err(output.unwrap_err());
         auto pixels = output.unwrap();
         rstd::slice_::copy_from_slice(pixels.view_mut().bytes, canvas.bytes());
@@ -441,26 +450,15 @@ struct AnimationDecoderState {
     }
 
     auto next_frame() -> GifResult<Option<AnimationFrame>> {
-        if (failed) return Err(Error::InvalidState());
-        if (ended) return Ok(Option<AnimationFrame> {});
         auto frame = pending.take();
         if (frame.is_none()) {
             auto read = stream->next_source_frame();
-            if (read.is_err()) {
-                failed = true;
-                return Err(read.unwrap_err());
-            }
+            if (read.is_err()) return Err(read.unwrap_err());
             frame = read.unwrap();
-            if (frame.is_none()) {
-                ended = true;
-                return Ok(Option<AnimationFrame> {});
-            }
+            if (frame.is_none()) return Ok(Option<AnimationFrame> {});
         }
         auto image = render(frame.unwrap());
-        if (image.is_err()) {
-            failed = true;
-            return Err(image.unwrap_err());
-        }
+        if (image.is_err()) return Err(image.unwrap_err());
         return Ok(Option<AnimationFrame>(Some(image.unwrap())));
     }
 };
@@ -471,34 +469,56 @@ auto matches_signature(slice<u8> bytes) noexcept -> bool {
     return signature == "GIF87a"_bytes || signature == "GIF89a"_bytes;
 }
 
-AnimationDecoder::AnimationDecoder(Box<AnimationDecoderState> state) noexcept
-    : state_(Some(rstd::move(state))) {
+AnimationDecoder::AnimationDecoder(Box<AnimationDecoderState, SharedAllocator> state) noexcept
+    : state_(Some(rstd::move(state))),
+      header_((*state_)->stream->header),
+      loops_((*state_)->stream->loop_count) {
 }
 
-AnimationDecoder::AnimationDecoder(AnimationDecoder&& other) noexcept: state_(other.state_.take()) {
+AnimationDecoder::AnimationDecoder(AnimationDecoder&& other) noexcept
+    : state_(other.state_.take()),
+      header_(rstd::exchange(other.header_, Header {})),
+      loops_(rstd::exchange(other.loops_, u32(1))),
+      ended_(rstd::exchange(other.ended_, false)) {
 }
 
 auto AnimationDecoder::operator=(AnimationDecoder&& other) noexcept -> AnimationDecoder& {
-    if (this != &other) state_ = other.state_.take();
+    if (this != &other) {
+        state_  = other.state_.take();
+        header_ = rstd::exchange(other.header_, Header {});
+        loops_  = rstd::exchange(other.loops_, u32(1));
+        ended_  = rstd::exchange(other.ended_, false);
+    }
     return *this;
 }
 
 AnimationDecoder::~AnimationDecoder() = default;
 
 auto AnimationDecoder::info() const noexcept -> Header {
-    return state_.is_some() ? (*state_)->stream->header : Header {};
+    return header_;
 }
 
 auto AnimationDecoder::loop_count() const noexcept -> u32 {
-    return state_.is_some() ? (*state_)->stream->loop_count : u32(1);
+    return loops_;
 }
 
 auto AnimationDecoder::next_frame() -> GifResult<Option<AnimationFrame>> {
+    if (ended_) return Ok(Option<AnimationFrame> {});
     if (state_.is_none()) return Err(Error::InvalidState());
-    return (*state_)->next_frame();
+    auto frame = (*state_)->next_frame();
+    loops_     = (*state_)->stream->loop_count;
+    if (frame.is_err()) {
+        state_ = None();
+        return Err(frame.unwrap_err());
+    }
+    if (frame->is_none()) {
+        state_ = None();
+        ended_ = true;
+    }
+    return frame;
 }
 
-StreamDecoder::StreamDecoder(Box<StreamDecoderState> state) noexcept
+StreamDecoder::StreamDecoder(Box<StreamDecoderState, SharedAllocator> state) noexcept
     : state_(Some(rstd::move(state))) {
 }
 
@@ -512,15 +532,19 @@ auto StreamDecoder::operator=(StreamDecoder&& other) noexcept -> StreamDecoder& 
 
 StreamDecoder::~StreamDecoder() = default;
 
-auto StreamDecoder::open(Box<dyn<io::Read>> input, DecodeLimits limits, usize max_working_bytes)
-    -> GifResult<StreamDecoder> {
-    return open_with_prefix(rstd::move(input), {}, limits, max_working_bytes);
+auto StreamDecoder::open(Box<dyn<io::Read>> input,
+                         DecodeLimits       limits,
+                         usize              max_working_bytes,
+                         SharedAllocator    allocator) -> GifResult<StreamDecoder> {
+    return open_with_prefix(
+        rstd::move(input), {}, limits, max_working_bytes, rstd::move(allocator));
 }
 
 auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>> input,
                                      slice<u8>          prefix,
                                      DecodeLimits       limits,
-                                     usize max_working_bytes) -> GifResult<StreamDecoder> {
+                                     usize              max_working_bytes,
+                                     SharedAllocator    allocator) -> GifResult<StreamDecoder> {
     if (prefix.len() > header_size) return Err(Error::InvalidData());
     if (limits.max_input_bytes < header_size) return Err(Error::LimitExceeded());
     array<u8, 13> wire {};
@@ -538,13 +562,16 @@ auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>> input,
                                u64(licolor::pixel_bytes(header.pixel_format()).to_primitive());
     if (raster_size > u64(limits.max_output_bytes.to_primitive()))
         return Err(Error::LimitExceeded());
-    auto state = Box<StreamDecoderState>::try_make(
+    auto control = allocator.clone();
+    auto state   = Box<StreamDecoderState, SharedAllocator>::try_make_in(
+        rstd::move(control),
         StreamDecoderState { { rstd::move(input), limits.max_input_bytes - header_size },
                              header,
                              palette_size(bytes[usize(10)]),
                              limits.max_output_bytes,
                              max_working_bytes,
-                             usize(bytes[usize(11)].to_primitive()) });
+                             usize(bytes[usize(11)].to_primitive()),
+                             rstd::move(allocator) });
     if (state.is_err()) return Err(Error::Allocation());
     return Ok(StreamDecoder(state.unwrap()));
 }
@@ -565,7 +592,7 @@ auto StreamDecoder::decode() && -> GifResult<Image> {
     auto frame = first.unwrap();
     if (frame.is_none()) return Err(Error::InvalidData());
 
-    auto output = raster(header.width, header.height, state->max_output_bytes);
+    auto output = raster(header.width, header.height, state->max_output_bytes, state->allocator);
     if (output.is_err()) return Err(output.unwrap_err());
     auto pixels = output.unwrap();
     auto drawn  = draw_frame(state->input,
@@ -573,7 +600,8 @@ auto StreamDecoder::decode() && -> GifResult<Image> {
                              state->global,
                              pixels.view_mut(),
                              state->max_working_bytes,
-                             false);
+                             false,
+                             state->allocator);
     if (drawn.is_err()) return Err(drawn.unwrap_err());
 
     for (;;) {
@@ -595,18 +623,24 @@ auto StreamDecoder::into_animation() && -> GifResult<AnimationDecoder> {
     if (first.is_err()) return Err(first.unwrap_err());
     auto frame = first.unwrap();
     if (frame.is_none()) return Err(Error::InvalidData());
-    auto canvas = raster(state->header.width, state->header.height, state->max_working_bytes);
+    auto canvas = raster(
+        state->header.width, state->header.height, state->max_working_bytes, state->allocator);
     if (canvas.is_err()) return Err(canvas.unwrap_err());
-    auto made = Box<AnimationDecoderState>::try_make(
-        AnimationDecoderState { rstd::move(state), canvas.unwrap(), frame });
+    auto control = state->allocator.clone();
+    auto made    = Box<AnimationDecoderState, SharedAllocator>::try_make_in(
+        rstd::move(control), AnimationDecoderState { rstd::move(state), canvas.unwrap(), frame });
     if (made.is_err()) return Err(Error::Allocation());
     return Ok(AnimationDecoder(made.unwrap()));
 }
 
-auto decode(slice<u8> bytes, DecodeLimits limits, usize max_working_bytes) -> GifResult<Image> {
+auto decode(slice<u8>       bytes,
+            DecodeLimits    limits,
+            usize           max_working_bytes,
+            SharedAllocator allocator) -> GifResult<Image> {
     auto input = Box<dyn<io::Read>>::try_make(io::Cursor(bytes));
     if (input.is_err()) return Err(Error::Allocation());
-    auto opened = StreamDecoder::open(input.unwrap(), limits, max_working_bytes);
+    auto opened =
+        StreamDecoder::open(input.unwrap(), limits, max_working_bytes, rstd::move(allocator));
     if (opened.is_err()) return Err(opened.unwrap_err());
     return opened.unwrap().decode();
 }

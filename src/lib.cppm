@@ -10,6 +10,7 @@ namespace ligif
 {
 struct StreamDecoderState;
 struct AnimationDecoderState;
+using rstd::alloc::SharedAllocator;
 } // namespace ligif
 
 export namespace ligif
@@ -66,8 +67,11 @@ struct DecodeLimits {
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
 
 class AnimationDecoder {
-    Option<Box<AnimationDecoderState>> state_;
-    explicit AnimationDecoder(Box<AnimationDecoderState> state) noexcept;
+    Option<Box<AnimationDecoderState, SharedAllocator>> state_;
+    Header                                              header_ {};
+    u32                                                 loops_ { 1 };
+    bool                                                ended_ { false };
+    explicit AnimationDecoder(Box<AnimationDecoderState, SharedAllocator> state) noexcept;
     friend class StreamDecoder;
 
 public:
@@ -83,8 +87,8 @@ public:
 };
 
 class StreamDecoder {
-    Option<Box<StreamDecoderState>> state_;
-    explicit StreamDecoder(Box<StreamDecoderState> state) noexcept;
+    Option<Box<StreamDecoderState, SharedAllocator>> state_;
+    explicit StreamDecoder(Box<StreamDecoderState, SharedAllocator> state) noexcept;
 
 public:
     StreamDecoder(const StreamDecoder&)                    = delete;
@@ -96,16 +100,16 @@ public:
     // Reads the logical screen header. The working limit covers LZW and any compositing buffers.
     static auto open(Box<dyn<rstd::io::Read>> input,
                      DecodeLimits             limits            = {},
-                     usize                    max_working_bytes = usize(256 * 1024 * 1024))
-        -> GifResult<StreamDecoder>;
+                     usize                    max_working_bytes = usize(256 * 1024 * 1024),
+                     SharedAllocator          allocator         = {}) -> GifResult<StreamDecoder>;
     // Copies up to 13 already-read bytes. The reader starts immediately after the prefix.
     static auto open_with_prefix(Box<dyn<rstd::io::Read>> input,
                                  slice<u8>                prefix,
-                                 DecodeLimits             limits = {},
-                                 usize max_working_bytes         = usize(256 * 1024 * 1024))
-        -> GifResult<StreamDecoder>;
-    auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
-    auto info() const&& -> const Header& = delete;
+                                 DecodeLimits             limits   = {},
+                                 usize           max_working_bytes = usize(256 * 1024 * 1024),
+                                 SharedAllocator allocator = {}) -> GifResult<StreamDecoder>;
+    auto        info() const& noexcept [[clang::lifetimebound]] -> const Header&;
+    auto        info() const&& -> const Header& = delete;
 
     // Draws the first image on a transparent canvas and consumes through the GIF trailer.
     auto decode() && -> GifResult<Image>;
@@ -113,9 +117,10 @@ public:
     auto into_animation() && -> GifResult<AnimationDecoder>;
 };
 
-auto decode(slice<u8>    bytes,
-            DecodeLimits limits            = {},
-            usize        max_working_bytes = usize(256 * 1024 * 1024)) -> GifResult<Image>;
+auto decode(slice<u8>       bytes,
+            DecodeLimits    limits            = {},
+            usize           max_working_bytes = usize(256 * 1024 * 1024),
+            SharedAllocator allocator         = {}) -> GifResult<Image>;
 } // namespace ligif
 
 export namespace rstd
