@@ -13,7 +13,8 @@ namespace io = rstd::io;
 constexpr usize header_size(13);
 constexpr u8    extension(0x21), image_separator(0x2c), trailer(0x3b);
 
-auto read_input(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& input, mut_ref<u8[]> bytes) -> GifResult<empty> {
+auto read_input(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& input, mut_ref<u8[]> bytes)
+    -> GifResult<empty> {
     auto read = io::read_exact(input, bytes);
     if (read.is_ok()) return Ok(empty {});
     auto error = read.unwrap_err();
@@ -24,7 +25,7 @@ auto read_input(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& input, mut_ref
 
 struct GifInput {
     Box<dyn<io::Read>, rstd::alloc::SharedAllocator> reader;
-    usize              remaining;
+    usize                                            remaining;
 
     auto read(mut_ref<u8[]> bytes) -> GifResult<empty> {
         const auto size = bytes.len();
@@ -406,7 +407,8 @@ struct AnimationDecoderState {
     Option<SourceFrame>                      pending;
     bool                                     at_first_frame = true;
 
-    auto render(SourceFrame frame, const SharedAllocator& output_memory) -> GifResult<AnimationFrame> {
+    auto render(SourceFrame frame, const SharedAllocator& output_memory)
+        -> GifResult<AnimationFrame> {
         const auto                   metadata  = frame.info();
         auto                         work_left = stream->max_working_bytes - canvas.bytes().len();
         Option<licolor::PixelBuffer> saved;
@@ -537,18 +539,18 @@ auto StreamDecoder::operator=(StreamDecoder&& other) noexcept -> StreamDecoder& 
 StreamDecoder::~StreamDecoder() = default;
 
 auto StreamDecoder::open(Box<dyn<io::Read>, rstd::alloc::SharedAllocator> input,
-                         DecodeLimits       limits,
-                         usize              max_working_bytes,
-                         SharedAllocator    allocator) -> GifResult<StreamDecoder> {
+                         DecodeLimits                                     limits,
+                         usize                                            max_working_bytes,
+                         SharedAllocator allocator) -> GifResult<StreamDecoder> {
     return open_with_prefix(
         rstd::move(input), {}, limits, max_working_bytes, rstd::move(allocator));
 }
 
 auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>, rstd::alloc::SharedAllocator> input,
-                                     slice<u8>          prefix,
-                                     DecodeLimits       limits,
-                                     usize              max_working_bytes,
-                                     SharedAllocator    allocator) -> GifResult<StreamDecoder> {
+                                     slice<u8>                                        prefix,
+                                     DecodeLimits                                     limits,
+                                     usize           max_working_bytes,
+                                     SharedAllocator allocator) -> GifResult<StreamDecoder> {
     if (prefix.len() > header_size) return Err(Error::InvalidData());
     if (limits.max_input_bytes < header_size) return Err(Error::LimitExceeded());
     array<u8, 13> wire {};
@@ -646,7 +648,8 @@ auto decode(slice<u8>       bytes,
             DecodeLimits    limits,
             usize           max_working_bytes,
             SharedAllocator allocator) -> GifResult<Image> {
-    auto input = Box<dyn<io::Read>, SharedAllocator>::try_make_in(allocator.clone(), io::Cursor(bytes));
+    auto input =
+        Box<dyn<io::Read>, SharedAllocator>::try_make_in(allocator.clone(), io::Cursor(bytes));
     if (input.is_err()) return Err(Error::Allocation());
     auto opened =
         StreamDecoder::open(input.unwrap(), limits, max_working_bytes, rstd::move(allocator));
