@@ -199,3 +199,35 @@ TEST(Gif, PreservesReadErrorsWhileSkippingLaterFrames) {
     EXPECT_TRUE(decoded.unwrap_err().is_Io());
     EXPECT_EQ(position, stop);
 }
+
+TEST(Gif, CollectsApplicationXmpThroughTheTrailer) {
+    using limediameta::PacketKind;
+    Vec<u8> data;
+    data.extend_from_slice(animated.subslice(0_usize, animated.len() - 1_usize));
+    data.extend_from_slice("\x21\xff\x0b"
+                           "XMP DataXMP<x/>\x01"_bytes);
+    for (unsigned i = 0; i < 256; ++i) data.push(u8(255 - i));
+    data.extend_from_slice("\0\x3b"_bytes);
+    auto  metadata = limediameta::Metadata::collect(4_usize).unwrap();
+    usize position {};
+    auto  stream =
+        ligif::StreamDecoder::open(
+            FragmentedInput { data.as_slice(), mut_ref<usize>::from_ref(position), 1_usize },
+            { .metadata = metadata })
+            .unwrap();
+    auto decoder = rstd::move(stream).into_animation().unwrap();
+    EXPECT_TRUE(decoder.next_frame().unwrap().is_some());
+    EXPECT_TRUE(decoder.next_frame().unwrap().is_some());
+    EXPECT_TRUE(metadata.bytes(PacketKind::Xmp).is_none());
+    EXPECT_TRUE(decoder.next_frame().unwrap().is_none());
+    EXPECT_EQ(*metadata.bytes(PacketKind::Xmp), "<x/>"_bytes);
+    EXPECT_EQ(position, data.len());
+    auto small = limediameta::Metadata::collect(3_usize).unwrap();
+    EXPECT_TRUE(
+        ligif::decode(data.as_slice(), { .metadata = small }).unwrap_err().is_LimitExceeded());
+    data[data.len() - 4_usize] = 2_u8;
+    EXPECT_TRUE(ligif::decode(data.as_slice()).is_ok());
+    auto bad = limediameta::Metadata::collect().unwrap();
+    EXPECT_TRUE(ligif::decode(data.as_slice(), { .metadata = bad }).unwrap_err().is_InvalidData());
+    EXPECT_TRUE(bad.bytes(PacketKind::Xmp).is_none());
+}

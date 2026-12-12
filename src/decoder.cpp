@@ -26,6 +26,7 @@ auto read_input(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& input, mut_ref
 struct GifInput {
     Box<dyn<io::Read>, rstd::alloc::SharedAllocator> reader;
     usize                                            remaining;
+    limediameta::Metadata                            metadata {};
 
     auto read(mut_ref<u8[]> bytes) -> GifResult<empty> {
         const auto size = bytes.len();
@@ -154,11 +155,48 @@ auto disposal_method(unsigned packed) noexcept -> Disposal {
     }
 }
 
+auto read_xmp(GifInput& input) -> GifResult<empty> {
+    // XMP is stored verbatim. GIF sub-block length bytes are also part of the packet.
+    constexpr usize trailer_size(258);
+    const auto      limit = input.metadata.max_packet_bytes().saturating_add(trailer_size);
+    auto            made  = input.metadata.allocate(usize());
+    if (made.is_err()) return Err(Error::Allocation());
+    auto bytes = made.unwrap();
+    for (;;) {
+        auto length = input.octet();
+        if (length.is_err()) return Err(length.unwrap_err());
+        auto       n     = usize(length.unwrap().to_primitive());
+        const auto extra = n + usize(1);
+        if (extra > limit - bytes.len()) return Err(Error::LimitExceeded());
+        if (extra > bytes.capacity() - bytes.len()) {
+            const auto grow = rstd::min(limit - bytes.len(), rstd::cmp::max(extra, bytes.len()));
+            if (bytes.try_reserve_exact(grow).is_err()) return Err(Error::Allocation());
+        }
+        bytes.push(n.as_cast<u8>());
+        if (n == usize()) break;
+        auto offset = bytes.len();
+        bytes.resize(offset + n, u8());
+        auto read = input.read(bytes.deref_mut().subslice(offset, n));
+        if (read.is_err()) return read;
+    }
+    if (bytes.len() < trailer_size) return Err(Error::InvalidData());
+    const auto end = bytes.len() - trailer_size;
+    if (bytes[end] != u8(1)) return Err(Error::InvalidData());
+    for (unsigned i = 0; i < 256; ++i)
+        if (bytes[end + usize(1 + i)] != u8(255 - i)) return Err(Error::InvalidData());
+    bytes.truncate(end);
+    if (input.metadata.store(limediameta::PacketKind::Xmp, rstd::move(bytes)).is_err())
+        return Err(Error::LimitExceeded());
+    return Ok(empty {});
+}
+
 auto read_application(GifInput& input, u32& loop_count) -> GifResult<empty> {
     array<u8, 11> identifier {};
     auto          read = input.read(identifier.as_mut_slice());
     if (read.is_err()) return read;
     const auto name = identifier.as_slice();
+    if (name == "XMP DataXMP"_bytes && input.metadata.wants(limediameta::PacketKind::Xmp))
+        return read_xmp(input);
     if (name != "NETSCAPE2.0"_bytes && name != "ANIMEXTS1.0"_bytes) return input.skip_subblocks();
 
     auto length = input.octet();
@@ -571,13 +609,14 @@ auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>, rstd::alloc::SharedAlloc
     auto control = allocator.clone();
     auto state   = Box<StreamDecoderState, SharedAllocator>::try_make_in(
         rstd::move(control),
-        StreamDecoderState { { rstd::move(input), limits.max_input_bytes - header_size },
-                             header,
-                             palette_size(bytes[usize(10)]),
-                             limits.max_output_bytes,
-                             max_working_bytes,
-                             usize(bytes[usize(11)].to_primitive()),
-                             rstd::move(allocator) });
+        StreamDecoderState {
+            { rstd::move(input), limits.max_input_bytes - header_size, limits.metadata },
+            header,
+            palette_size(bytes[usize(10)]),
+            limits.max_output_bytes,
+            max_working_bytes,
+            usize(bytes[usize(11)].to_primitive()),
+            rstd::move(allocator) });
     if (state.is_err()) return Err(Error::Allocation());
     return Ok(StreamDecoder(state.unwrap()));
 }

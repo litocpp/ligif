@@ -3,6 +3,7 @@ module;
 export module ligif;
 export import rstd;
 export import licolor;
+export import limediameta;
 
 using namespace rstd::prelude;
 
@@ -60,8 +61,9 @@ struct AnimationFrame {
 };
 
 struct DecodeLimits {
-    usize max_input_bytes { 256 * 1024 * 1024 };
-    usize max_output_bytes { 256 * 1024 * 1024 };
+    usize                 max_input_bytes { 256 * 1024 * 1024 };
+    usize                 max_output_bytes { 256 * 1024 * 1024 };
+    limediameta::Metadata metadata {};
 };
 
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
