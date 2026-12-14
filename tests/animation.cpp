@@ -247,6 +247,70 @@ TEST(GifAnimation, ReportsLoopCountAndReadsExactlyThroughTrailer) {
     EXPECT_EQ(position, length);
 }
 
+TEST(GifAnimation, AcceptsMissingLzwEndCodeAfterAllPixels) {
+    Vec<u8> gif;
+    gif.extend_from_slice(screen);
+    append_frame(gif, u8(), u8(), u8(1), u8(1), "\x0c"_bytes);
+    append_frame(gif, u8(), u8(), u8(1), u8(1), index_two);
+    gif.extend_from_slice(trailer);
+
+    auto decoded = ligif::decode(gif.as_slice());
+    ASSERT_TRUE(decoded.is_ok());
+    auto image = decoded.unwrap();
+    EXPECT_EQ(image.pixels.bytes().subslice(usize(), usize(4)), "\xa0\0\0\xff"_bytes);
+
+    auto animation = open_animation(gif.as_slice()).unwrap();
+    auto first     = animation.next_frame().unwrap().unwrap();
+    EXPECT_EQ(first.pixels.bytes(), image.pixels.bytes());
+    auto second = animation.next_frame().unwrap().unwrap();
+    EXPECT_EQ(second.pixels.bytes().subslice(usize(), usize(4)), "\0\xb0\0\xff"_bytes);
+    EXPECT_TRUE(animation.next_frame().unwrap().is_none());
+}
+
+TEST(GifAnimation, MissingLzwEndCodeRequiresAllPixelsAndBlockTerminator) {
+    Vec<u8> gif;
+    gif.extend_from_slice(screen);
+    append_frame(gif, u8(), u8(), u8(1), u8(1), "\x0c"_bytes);
+    const auto without_terminator = gif.as_slice().subslice(usize(), gif.len() - usize(1));
+    auto       truncated          = first_frame(without_terminator, usize::MAX);
+    ASSERT_TRUE(truncated.is_err());
+    EXPECT_TRUE(truncated.unwrap_err().is_UnexpectedEof());
+
+    append_frame(gif, u8(), u8(), u8(2), u8(1), "\x0c"_bytes);
+    gif.extend_from_slice(trailer);
+    auto animation = open_animation(gif.as_slice()).unwrap();
+    ASSERT_TRUE(animation.next_frame().unwrap().is_some());
+    auto short_frame = animation.next_frame();
+    ASSERT_TRUE(short_frame.is_err());
+    EXPECT_TRUE(short_frame.unwrap_err().is_UnexpectedEof());
+}
+
+TEST(GifAnimation, SkipsCodesAndSubblocksAfterTheLastPixel) {
+    Vec<u8> gif;
+    gif.extend_from_slice(screen);
+    // Clear, 1, invalid code 7. A second sub-block contains record markers.
+    append_frame(gif, u8(), u8(), u8(1), u8(1), "\xcc\x01"_bytes);
+    gif.truncate(gif.len() - usize(1));
+    gif.extend_from_slice("\x03\xff\x2c"_bytes);
+    auto truncated = first_frame(gif.as_slice(), usize::MAX);
+    ASSERT_TRUE(truncated.is_err());
+    EXPECT_TRUE(truncated.unwrap_err().is_UnexpectedEof());
+    gif.extend_from_slice("\x3b\0"_bytes);
+
+    append_frame(gif, u8(), u8(), u8(2), u8(1), "\x8c\x01"_bytes);
+    append_frame(gif, u8(), u8(), u8(1), u8(1), index_two);
+    gif.extend_from_slice(trailer);
+
+    auto animation = open_animation(gif.as_slice()).unwrap();
+    auto first     = animation.next_frame().unwrap().unwrap();
+    EXPECT_EQ(first.pixels.bytes().subslice(usize(), usize(4)), "\xa0\0\0\xff"_bytes);
+    auto second = animation.next_frame().unwrap().unwrap();
+    EXPECT_EQ(second.pixels.bytes().subslice(usize(), usize(8)), "\xa0\0\0\xff\xa0\0\0\xff"_bytes);
+    auto third = animation.next_frame().unwrap().unwrap();
+    EXPECT_EQ(third.pixels.bytes().subslice(usize(), usize(4)), "\0\xb0\0\xff"_bytes);
+    EXPECT_TRUE(animation.next_frame().unwrap().is_none());
+}
+
 TEST(GifAnimation, InvalidLaterImageDoesNotChangeFirstImageDecoding) {
     Vec<u8> gif;
     gif.extend_from_slice(screen);

@@ -296,8 +296,11 @@ auto decode_frame(GifInput&              input,
     auto code_size = input.lzw_code_size();
     if (code_size.is_err()) return Err(code_size.unwrap_err());
     const auto pixels = output.frame.width * output.frame.height;
-    auto       made   = licompto::LzwDecoder::make(
-        code_size.unwrap(), u64(pixels.to_primitive()), max_working_bytes, allocator.clone());
+    auto       made   = licompto::LzwDecoder::make(code_size.unwrap(),
+                                                   u64(pixels.to_primitive()),
+                                                   max_working_bytes,
+                                                   allocator.clone(),
+                                                   licompto::LzwTermination::OutputSize);
     if (made.is_err()) {
         auto error = made.unwrap_err();
         if (error.is_Allocation()) return Err(Error::Allocation());
@@ -311,32 +314,23 @@ auto decode_frame(GifInput&              input,
         auto length = input.octet();
         if (length.is_err()) return Err(length.unwrap_err());
         const auto size = usize(length.unwrap().to_primitive());
-        const auto end  = size == usize() ? licompto::InputEnd::End : licompto::InputEnd::More;
-        auto       read = input.read(compressed.as_mut_slice().subslice(usize(), size));
+        if (size == usize()) return Err(Error::UnexpectedEof());
+        auto read = input.read(compressed.as_mut_slice().subslice(usize(), size));
         if (read.is_err()) return read;
         const auto bytes = compressed.as_slice().subslice(usize(), size);
         usize      consumed {};
         for (;;) {
-            auto step = decoder.process(
-                bytes.subslice(consumed, size - consumed), indices.as_mut_slice(), end);
-            if (step.is_err()) {
-                if (step.unwrap_err().is_UnexpectedEof()) return Err(Error::UnexpectedEof());
-                return Err(Error::InvalidData());
-            }
+            auto step =
+                decoder.process(bytes.subslice(consumed, size - consumed), indices.as_mut_slice());
+            if (step.is_err()) return Err(Error::InvalidData());
             const auto progress = step.unwrap();
             consumed += progress.consumed;
             auto written =
                 output.append(indices.as_slice().subslice(usize(), progress.written), palette);
             if (written.is_err()) return written;
-            if (progress.status == licompto::StreamStatus::StreamEnd) {
-                if (output.written != pixels) return Err(Error::InvalidData());
-                if (end == licompto::InputEnd::End) return Ok(empty {});
-                return input.skip_subblocks();
-            }
-            if (progress.status == licompto::StreamStatus::NeedInput) {
-                if (end == licompto::InputEnd::End) return Err(Error::UnexpectedEof());
-                break;
-            }
+            // Some encoders omit the LZW end code after the last pixel.
+            if (progress.status == licompto::StreamStatus::StreamEnd) return input.skip_subblocks();
+            if (progress.status == licompto::StreamStatus::NeedInput) break;
         }
     }
 }
