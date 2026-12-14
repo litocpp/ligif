@@ -1,3 +1,11 @@
+<release version="0.1.2" date="2026-12-15">
+  <description>
+    <ul>
+      <li>Accept GIF frames without an LZW end code once all pixels have been decoded.</li>
+      <li>Skip remaining image data through the block terminator before reading the next frame.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.1" date="2026-12-13">
   <description>
     <ul>

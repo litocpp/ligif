@@ -1,6 +1,6 @@
 [package]
 name = "ligif"
-version = "0.1.1"
+version = "0.1.2"
 license = "MIT OR Apache-2.0"
 authors = ["hypengw <hypengwip@gmail.com>"]
 
@@ -23,7 +23,7 @@ rtti = false
 limediameta = { version = "0.1.0", pub = true }
 rstd-std = { version = "0.1.17", pub = true }
 licolor = { version = "0.1.0", pub = true }
-licompto = { version = "0.1.0" }
+licompto = { version = "0.1.5" }
 
 [dev-dependencies]
 rstd-test = { version = "0.1.17" }
