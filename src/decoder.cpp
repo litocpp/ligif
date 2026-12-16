@@ -83,9 +83,33 @@ auto palette_size(u8 packed) noexcept -> usize {
     return (flags & 128u) ? usize(2u << (flags & 7u)) : usize();
 }
 
+static_assert(sizeof(licolor::Srgba8) == 4);
+
 struct Palette {
-    array<licolor::Rgb8, 256> colors {};
-    usize                     count {};
+    array<licolor::Srgba8, 256> colors {};
+    usize                       count {};
+
+    auto expand(slice<u8> indices, mut_ref<u8[]> row, unsigned transparent) const noexcept -> bool {
+        const auto length = indices.len().to_primitive();
+        const auto size   = count.to_primitive();
+        // The caller bounds the RGBA span to exactly four bytes per index.
+        [[unsafe]] {
+            const auto* input  = indices.as_raw_ptr();
+            auto*       output = row.as_raw_ptr();
+            const auto* table  = colors.data();
+            if (size == 256 && transparent == 256) {
+                for (size_t i = 0; i < length; ++i)
+                    __builtin_memcpy(output + 4 * i, table + unsigned(input[i]), 4);
+            } else {
+                for (size_t i = 0; i < length; ++i) {
+                    const auto index = unsigned(input[i]);
+                    if (index >= size) return false;
+                    if (index != transparent) __builtin_memcpy(output + 4 * i, table + index, 4);
+                }
+            }
+        }
+        return true;
+    }
 };
 
 auto read_palette(GifInput& input, usize size, Palette& palette) -> GifResult<empty> {
@@ -251,39 +275,36 @@ auto read_extension(GifInput& input, GraphicControl& graphic, u32& loop_count) -
 struct FrameOutput {
     Frame                 frame;
     licolor::PixelViewMut canvas;
-    Option<u8>            transparency;
+    unsigned              transparent;
     usize                 written {}, x {}, y {};
     usize                 pass {};
 
+    void next_row() noexcept {
+        x = usize();
+        if (! frame.interlaced) {
+            ++y;
+            return;
+        }
+        constexpr array<usize, 4> starts { usize(0), usize(4), usize(2), usize(1) };
+        constexpr array<usize, 4> steps { usize(8), usize(8), usize(4), usize(2) };
+        y += steps[pass];
+        while (y >= frame.height && pass < usize(3)) y = starts[++pass];
+    }
+
     auto append(slice<u8> indices, const Palette& palette) -> GifResult<empty> {
         if (indices.len() > frame.width * frame.height - written) return Err(Error::InvalidData());
-        const auto grayscale = palette.count == usize();
-        for (auto index : indices) {
-            const auto i = usize(index.to_primitive());
-            if (! grayscale && i >= palette.count) return Err(Error::InvalidData());
-            if (transparency.is_none() || *transparency != index) {
-                const auto color =
-                    grayscale ? licolor::Rgb8 { index, index, index } : palette.colors[i];
-                const auto pixel = (frame.top + y) * canvas.stride + (frame.left + x) * usize(4);
-                canvas.bytes[pixel + usize(0)] = color.red;
-                canvas.bytes[pixel + usize(1)] = color.green;
-                canvas.bytes[pixel + usize(2)] = color.blue;
-                canvas.bytes[pixel + usize(3)] = u8(255);
-            }
-            ++written;
-            ++x;
-            if (x == frame.width) {
-                x = usize();
-                if (! frame.interlaced) {
-                    ++y;
-                } else {
-                    constexpr array<usize, 4> starts { usize(0), usize(4), usize(2), usize(1) };
-                    constexpr array<usize, 4> steps { usize(8), usize(8), usize(4), usize(2) };
-                    y += steps[pass];
-                    while (y >= frame.height && pass < usize(3)) y = starts[++pass];
-                }
-            }
+        usize offset {};
+        while (offset < indices.len()) {
+            const auto count = rstd::min(frame.width - x, indices.len() - offset);
+            const auto start = (frame.top + y) * canvas.stride + (frame.left + x) * usize(4);
+            auto       row   = canvas.bytes.subslice(start, count * usize(4));
+            if (! palette.expand(indices.subslice(offset, count), row, transparent))
+                return Err(Error::InvalidData());
+            offset += count;
+            x += count;
+            if (x == frame.width) next_row();
         }
+        written += indices.len();
         return Ok(empty {});
     }
 };
@@ -350,15 +371,23 @@ auto draw_frame(GifInput&              input,
                 usize                  max_working_bytes,
                 bool                   allow_grayscale,
                 const SharedAllocator& allocator) -> GifResult<empty> {
+    const auto  transparent = frame.control.transparency.is_some()
+                                  ? unsigned(frame.control.transparency->to_primitive())
+                                  : 256u;
+    FrameOutput output { frame.rect, canvas, transparent };
+    if (frame.rect.local_colors == usize() && global.count != usize())
+        return decode_frame(input, output, global, max_working_bytes, allocator);
+
     Palette local {};
     if (frame.rect.local_colors != usize()) {
         auto read = read_palette(input, frame.rect.local_colors, local);
         if (read.is_err()) return read;
+    } else {
+        if (! allow_grayscale) return Err(Error::InvalidData());
+        local.count = usize(256);
+        for (unsigned i = 0; i < 256; ++i) local.colors[usize(i)] = { u8(i), u8(i), u8(i) };
     }
-    const auto& palette = frame.rect.local_colors == usize() ? global : local;
-    if (palette.count == usize() && ! allow_grayscale) return Err(Error::InvalidData());
-    FrameOutput output { frame.rect, canvas, frame.control.transparency };
-    return decode_frame(input, output, palette, max_working_bytes, allocator);
+    return decode_frame(input, output, local, max_working_bytes, allocator);
 }
 
 auto raster(u32 width, u32 height, usize limit, const SharedAllocator& allocator)
@@ -375,19 +404,13 @@ auto raster(u32 width, u32 height, usize limit, const SharedAllocator& allocator
     return Ok(allocated.unwrap());
 }
 
-void copy_rect(licolor::PixelView source, licolor::PixelViewMut destination) {
-    for (u32 y {}; y < source.height; ++y)
-        rstd::slice_::copy_from_slice(destination.row(y).unwrap(), source.row(y).unwrap());
-}
-
 void fill_rect(licolor::PixelViewMut destination, licolor::Srgba8 color) {
     for (u32 y {}; y < destination.height; ++y) {
         auto row = destination.row(y).unwrap();
-        for (usize i {}; i < row.len(); i += usize(4)) {
-            row[i]            = color.r;
-            row[i + usize(1)] = color.g;
-            row[i + usize(2)] = color.b;
-            row[i + usize(3)] = color.a;
+        [[unsafe]] {
+            auto* output = row.as_raw_ptr();
+            for (size_t i = 0; i < row.len().to_primitive(); i += 4)
+                __builtin_memcpy(output + i, &color, 4);
         }
     }
 }
@@ -428,8 +451,7 @@ struct StreamDecoderState {
     auto background(GraphicControl control) const noexcept -> licolor::Srgba8 {
         if (control.transparency.is_some() || background_index >= global.count)
             return { u8(), u8(), u8(), u8() };
-        const auto color = global.colors[background_index];
-        return { color.red, color.green, color.blue, u8(255) };
+        return global.colors[background_index];
     }
 };
 
@@ -441,43 +463,36 @@ struct AnimationDecoderState {
 
     auto render(SourceFrame frame, const SharedAllocator& output_memory)
         -> GifResult<AnimationFrame> {
-        const auto                   metadata  = frame.info();
-        auto                         work_left = stream->max_working_bytes - canvas.bytes().len();
-        Option<licolor::PixelBuffer> saved;
-        if (metadata.disposal == Disposal::Previous) {
-            auto storage = raster(metadata.width, metadata.height, work_left, stream->allocator);
-            if (storage.is_err()) return Err(storage.unwrap_err());
-            auto snapshot = storage.unwrap();
-            auto part = canvas.view()
-                            .subview(metadata.left, metadata.top, metadata.width, metadata.height)
-                            .unwrap();
-            copy_rect(part, snapshot.view_mut());
-            work_left -= snapshot.bytes().len();
-            saved = Some(rstd::move(snapshot));
+        const auto metadata = frame.info();
+        const auto draw     = [&](licolor::PixelBuffer& target) {
+            return draw_frame(stream->input,
+                              frame,
+                              stream->global,
+                              target.view_mut(),
+                              stream->max_working_bytes - canvas.bytes().len(),
+                              ! at_first_frame,
+                              stream->allocator);
+        };
+        const bool restore = metadata.disposal == Disposal::Previous;
+        if (! restore) {
+            auto drawn = draw(canvas);
+            if (drawn.is_err()) return Err(drawn.unwrap_err());
         }
-
-        auto drawn = draw_frame(stream->input,
-                                frame,
-                                stream->global,
-                                canvas.view_mut(),
-                                work_left,
-                                ! at_first_frame,
-                                stream->allocator);
-        if (drawn.is_err()) return Err(drawn.unwrap_err());
         auto output =
             raster(canvas.width(), canvas.height(), stream->max_output_bytes, output_memory);
         if (output.is_err()) return Err(output.unwrap_err());
         auto pixels = output.unwrap();
         rstd::slice_::copy_from_slice(pixels.view_mut().bytes, canvas.bytes());
 
-        if (metadata.disposal == Disposal::Background || saved.is_some()) {
+        if (restore) {
+            // The output owns this frame, so the canvas can stay at its previous contents.
+            auto drawn = draw(pixels);
+            if (drawn.is_err()) return Err(drawn.unwrap_err());
+        } else if (metadata.disposal == Disposal::Background) {
             auto part = canvas.view_mut()
                             .subview(metadata.left, metadata.top, metadata.width, metadata.height)
                             .unwrap();
-            if (saved.is_some())
-                copy_rect(saved->view(), part);
-            else
-                fill_rect(part, stream->background(frame.control));
+            fill_rect(part, stream->background(frame.control));
         }
         at_first_frame = false;
         return Ok(AnimationFrame { metadata, rstd::move(pixels) });

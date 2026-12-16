@@ -378,7 +378,28 @@ TEST(GifAnimation, UsesGrayIndicesWhenOnlyTheLaterImageLacksAPalette) {
               "\0\0\0\0\0\0\0\0\0\0\0\0"_bytes);
 }
 
-TEST(GifAnimation, RestorePreviousSavesOnlyTheAffectedRectangle) {
+TEST(GifAnimation, LastPaletteIndexCanBeOpaqueOrTransparent) {
+    Vec<u8> gif;
+    gif.extend_from_slice("GIF89a\x01\0\x01\0\x87\0\0"_bytes);
+    for (unsigned i = 0; i < 255; ++i) gif.extend_from_slice("\0\0\0"_bytes);
+    gif.extend_from_slice("\x12\x34\x56"_bytes);
+
+    // Clear, color 255, End at nine bits per code.
+    constexpr auto frame = "\x2c\0\0\0\0\x01\0\x01\0\0\x08\x04\0\xff\x05\x04\0"_bytes;
+    gif.extend_from_slice("\x21\xf9\x04\x0c\0\0\0\0"_bytes);
+    gif.extend_from_slice(frame);
+    gif.extend_from_slice("\x21\xf9\x04\x01\0\0\xff\0"_bytes);
+    gif.extend_from_slice(frame);
+    gif.extend_from_slice(trailer);
+
+    auto animation   = open_animation(gif.as_slice()).unwrap();
+    auto opaque      = animation.next_frame().unwrap().unwrap();
+    auto transparent = animation.next_frame().unwrap().unwrap();
+    EXPECT_EQ(opaque.pixels.bytes(), "\x12\x34\x56\xff"_bytes);
+    EXPECT_EQ(transparent.pixels.bytes(), "\0\0\0\0"_bytes);
+}
+
+TEST(GifAnimation, RestorePreviousLeavesTheCanvasIntact) {
     Vec<u8> gif;
     gif.extend_from_slice("GIF89a\xff\0\xff\0\x80\0\0"
                           "\0\0\0\xa0\0\0"_bytes);
@@ -397,4 +418,37 @@ TEST(GifAnimation, RestorePreviousSavesOnlyTheAffectedRectangle) {
     EXPECT_EQ(first.pixels.bytes().subslice(offset, usize(4)), "\xa0\0\0\xff"_bytes);
     auto second = animation.next_frame().unwrap().unwrap();
     EXPECT_EQ(second.pixels.bytes().subslice(offset, usize(4)), "\0\0\0\0"_bytes);
+}
+
+TEST(GifAnimation, InterlacedRowsCrossOutputChunksWithoutASecondWorkingCanvas) {
+    Vec<u8> gif;
+    gif.extend_from_slice("GIF89a\x04\x01\x28\0\x80\0\0"
+                          "\0\0\0\xa0\0\0"_bytes);
+    gif.extend_from_slice("\x21\xf9\x04\x0c\0\0\0\0"_bytes);
+    gif.extend_from_slice("\x2c\0\0\0\0\x04\x01\x28\0\x40\x02"_bytes);
+    // One sub-block per 260-pixel row. The first interlace pass is red.
+    for (unsigned y = 0; y < 40; ++y) {
+        gif.push(u8(195));
+        const auto group = y < 5 ? "\x0c\xc3\x30"_bytes : "\x04\x41\x10"_bytes;
+        for (unsigned i = 0; i < 65; ++i) gif.extend_from_slice(group);
+    }
+    gif.extend_from_slice("\x01\x05\0"_bytes);
+    append_frame(gif, u8(), u8(), u8(1), u8(1), index_one);
+    gif.extend_from_slice(trailer);
+
+    constexpr usize canvas_bytes(260 * 40 * 4);
+    auto            animation = open_animation(gif.as_slice(),
+                                               { .max_output_bytes = canvas_bytes },
+                                               canvas_bytes + usize(32 * 1024))
+                                    .unwrap();
+    auto            first     = animation.next_frame().unwrap().unwrap();
+    auto            second    = animation.next_frame().unwrap().unwrap();
+    for (unsigned y = 0; y < 40; ++y) {
+        const auto expected = y % 8 == 0 ? "\xa0\0\0\xff"_bytes : "\0\0\0\xff"_bytes;
+        const auto start    = usize(y * 260 * 4);
+        EXPECT_EQ(first.pixels.bytes().subslice(start, usize(4)), expected);
+        EXPECT_EQ(first.pixels.bytes().subslice(start + usize(259 * 4), usize(4)), expected);
+    }
+    EXPECT_EQ(second.pixels.bytes().subslice(usize(), usize(8)), "\xa0\0\0\xff\0\0\0\0"_bytes);
+    EXPECT_TRUE(animation.next_frame().unwrap().is_none());
 }
